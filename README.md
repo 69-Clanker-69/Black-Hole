@@ -10,7 +10,7 @@ A real-time relativistic black hole rendered entirely in a single HTML file. Eve
 
 ## 🌐 Live demo
 
-Open [`Blackhole.html`](./Blackhole.html) in a browser — that's it, it's fully self-contained. Three.js loads from CDN, everything else is inline.
+**▶️ [https://69-clanker-69.github.io/Black-Hole/](https://69-clanker-69.github.io/Black-Hole/)** — or just open [`Blackhole.html`](./Blackhole.html) locally in a browser; it's fully self-contained. Three.js loads from CDN, everything else is inline.
 
 ## Features
 
@@ -60,6 +60,7 @@ Single file, zero build step, zero dependencies to install:
 ```
 .
 ├── Blackhole.html        # the entire simulation — open it in a browser
+├── index.html            # redirect to Blackhole.html for GitHub Pages
 ├── blackhole-view-1.png  # angled view, Doppler beaming visible
 ├── blackhole-view-2.png  # shallower view, lensed disk arc
 └── README.md
