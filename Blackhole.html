@@ -1,0 +1,348 @@
+
+                        <!DOCTYPE html>
+                        <html lang="en">
+                        <head>
+                            <meta charset="UTF-8">
+                            <meta name="viewport" content="width=device-width, initial-scale=1.0">
+							<style>
+								body {
+									background-color: white; /* Ensure the iframe has a white background */
+								}
+
+								
+							</style>
+                        </head>
+                        <body>
+                            <!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Black hole</title>
+<style>html,body{margin:0;height:100%;overflow:hidden;background:#000}canvas{display:block}#info{position:fixed;left:8px;bottom:8px;color:#8f8;font:12px monospace}#fps{position:fixed;right:8px;top:8px;color:#8f8;font:12px monospace}</style>
+<script type="importmap">
+{ "imports": {
+  "three":         "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+  "three/webgpu":  "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.webgpu.js",
+  "three/tsl":     "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.tsl.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+}}
+</script>
+</head>
+<body>
+<div id="info"></div>
+<div id="fps"></div>
+<script type="module">
+import * as THREE from 'three/webgpu';
+import { rtt, int, Fn, Loop, If, Break, uniform, screenUV, vec2, vec3, vec4, float, length, normalize, cross, dot, clamp, max, floor, fract, sin, step } from 'three/tsl';
+import { mix, pow, log, sqrt, abs, select, time, mx_noise_float, mx_fractal_noise_float } from 'three/tsl';
+
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+import GUI from 'three/addons/libs/lil-gui.module.min.js';
+
+// Renderer: WebGPU with WebGL 2 fallback
+const renderer = new THREE.WebGPURenderer();
+renderer.setPixelRatio(1);
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+await renderer.init();
+document.getElementById('info').textContent = renderer.backend.isWebGPUBackend ? 'WebGPU' : 'WebGL 2 fallback';
+
+// Camera basis sent into the shader as uniforms
+const uCamPos = uniform(new THREE.Vector3(0, 0, 15));
+const uRight = uniform(new THREE.Vector3(1, 0, 0));
+const uUp = uniform(new THREE.Vector3(0, 1, 0));
+const uFwd = uniform(new THREE.Vector3(0, 0, -1));
+const uFov = uniform(60.0);                          // degrees, kept in sync with camera.fov
+const uTanHalfFov = uniform(Math.tan(THREE.MathUtils.degToRad(60) / 2));
+const uAspect = uniform(innerWidth / innerHeight);
+
+const uSteps = uniform(300, 'int');
+
+// Disk physics controls
+const uTPeak = uniform(6000.0);
+const uExposure = uniform(1.0);
+const uShift = uniform(1.0);      // 1.0 = colour shift on, 0.0 = off
+const uTurb = uniform(0.6);       // turbulence depth
+const uDiskIn = uniform(3.0);     // disk inner radius, physics default 3
+const uDiskOut = uniform(12.0);   // disk outer radius, physics default 12
+
+// Starfield. Three noise octaves at different frequencies and sharpness give a rough
+// range of star sizes and densities. Noise varies smoothly across the sphere, so unlike
+// a hashed cubic grid there are no cell boundaries to line up with the axes and no stars
+// popping in and out as the camera turns.
+const starLayer = Fn(([dir, freq, sharpness, gain]) => {
+  const n = mx_noise_float(dir.mul(freq));
+  const h = clamp(n.mul(0.5).add(0.5), float(0.0), float(1.0));   // assume noise spans -1..1
+  return clamp(pow(h, sharpness).mul(gain), float(0.0), float(1.0));
+});
+
+const stars = Fn(([dir]) => {
+  const big = starLayer(dir, 40.0, 30.0, 8.0);
+  const mid = starLayer(dir, 95.0, 60.0, 5.0);
+  const small = starLayer(dir, 200.0, 90.0, 3.0);
+  const tint = clamp(mx_noise_float(dir.mul(3.0)).mul(0.5).add(0.5), float(0.0), float(1.0));
+  const col = mix(vec3(1.0, 0.82, 0.66), vec3(0.72, 0.85, 1.0), tint);
+  return col.mul(big.add(mid).add(small));
+});
+
+// Null geodesic acceleration: a = -1.5 * h2 * pos / r^5
+const accel = Fn(([pos, h2]) => {
+  const r2 = dot(pos, pos);
+  return pos.mul(h2.mul(-1.5).div(r2.mul(r2).mul(r2.sqrt())));
+});
+
+// Rotate a point about the +y axis; cos(a) built from sin(a + pi/2)
+const rotY = Fn(([p, a]) => {
+  const ca = sin(a.add(1.5707963268));
+  const sa = sin(a);
+  return vec3(p.x.mul(ca).sub(p.z.mul(sa)), p.y, p.x.mul(sa).add(p.z.mul(ca)));
+});
+
+// Turbulence at a disk point, co-rotating with the gas at local Omega.
+// Two noise copies a quarter period apart. Each weight is a triangle in that copy's own
+// age: zero when it resets, one halfway through its life. A copy therefore never carries
+// full weight at the moment it snaps back to an unwound pattern, which is what caused the
+// flicker. Weights are normalised by their sum because a quarter offset makes that sum
+// vary between 0.5 and 1.5 instead of staying at 1.
+const TURB_PERIOD = 4.0;
+const diskNoise = Fn(([hit]) => {
+  const r = length(hit);
+  const omega = sqrt(float(0.5).div(pow(max(r, 0.001), 1.5)));   // Omega = sqrt(1 / (2 r^3))
+
+  const ageA = fract(time.div(TURB_PERIOD));                      // 0..1, resets here
+  const ageB = fract(ageA.add(0.25));                             // quarter period behind
+
+  const wA = float(1.0).sub(abs(ageA.mul(2.0).sub(1.0)));         // triangle: 0 at reset, 1 at age 0.5
+  const wB = float(1.0).sub(abs(ageB.mul(2.0).sub(1.0)));
+  const wSum = max(wA.add(wB), float(0.001));                     // never zero for a quarter offset
+  const nA = wA.div(wSum);
+  const nB = wB.div(wSum);
+
+  const base = vec3(hit.x, 0.0, hit.z);
+  const pA = rotY(base, omega.mul(ageA.mul(-TURB_PERIOD)));
+  const pB = rotY(base, omega.mul(ageB.mul(-TURB_PERIOD)));
+  const coordA = vec3(pA.x.mul(0.6), pA.z.mul(0.6), r.mul(0.3));
+  const coordB = vec3(pB.x.mul(0.6), pB.z.mul(0.6), r.mul(0.3));
+
+  const nAv = mx_fractal_noise_float(coordA);
+  const nBv = mx_fractal_noise_float(coordB);
+  return nAv.mul(nA).add(nBv.mul(nB));
+});
+
+// Blackbody colour from temperature in kelvin, returned as linear 0..1
+const blackbody = Fn(([T]) => {
+  const t = clamp(T, 1000.0, 40000.0).div(100.0).toVar();
+  const tm60 = max(t.sub(60.0), float(0.001)).toVar();   // keep pow() away from 0
+  const tm10 = max(t.sub(10.0), float(0.001)).toVar();   // keep log() away from 0
+  const R = select(t.greaterThan(66.0),
+                   float(329.698727446).mul(pow(tm60, -0.1332047592)),
+                   float(255.0));
+  const G = select(t.greaterThan(66.0),
+                   float(288.1221695283).mul(pow(tm60, -0.0755148492)),
+                   float(99.4708025861).mul(log(t)).sub(161.1195681661));
+  const B = select(t.greaterThan(66.0),
+                   float(255.0),
+                   select(t.lessThan(19.0),
+                          float(0.0),
+                          float(138.5177312231).mul(log(tm10)).sub(305.0447927307)));
+  const rgb = clamp(vec3(R, G, B), vec3(0.0), vec3(255.0));
+  return pow(rgb.div(255.0), float(2.2));
+});
+
+// One disk crossing: temperature, g factor, blackbody colour, brightness, turbulence
+const diskSample = Fn(([hit, b, sCam, n]) => {
+  const r = length(hit).toVar();
+  const rr = max(r, 3.0001);                                  // f(r) undefined at r <= 3
+  const f = pow(rr, -0.75).mul(pow(max(float(1.0).sub(sqrt(float(3.0).div(rr))), 0.0), 0.25));
+  const omega = sqrt(float(0.5).div(pow(r, 1.5)));            // Omega = sqrt(1 / (2 r^3))
+  const grav = sqrt(max(float(1.0).sub(float(1.5).div(r)), 0.0));
+  const den = sCam.mul(float(1.0).sub(omega.mul(b)));
+  const g = clamp(grav.div(max(den, 0.02)), 0.05, 20.0);      // numerical guards
+  const gUse = mix(float(1.0), g, uShift);                    // shift off -> g = 1
+  const rel = max(float(0.0), gUse.mul(f).div(0.214));        // T_obs / T_peak
+  const col = blackbody(rel.mul(uTPeak));
+  const bright = pow(rel, 4.0).mul(mix(float(1.0), n.mul(2.0), uTurb));   // (T_obs/T_peak)^4 * turbulence
+  return col.mul(bright).mul(uExposure);
+});
+
+// The whole ray march, one pixel
+const trace = Fn(() => {
+  const ndc = screenUV.mul(2.0).sub(1.0);
+  const rd = normalize(
+    uFwd.add(uRight.mul(ndc.x.mul(uAspect).mul(uTanHalfFov)))
+        .sub(uUp.mul(ndc.y.mul(uTanHalfFov)))   // screenUV.y points down
+  );
+  const pos = uCamPos.toVar();
+  const radial = normalize(uCamPos);
+  const vr = radial.mul(dot(rd, radial));
+  const s = float(1.0).sub(float(1.0).div(length(uCamPos))).sqrt();
+  const vel = vr.add(rd.sub(vr).div(s)).toVar();   // curved-space launch correction
+  const c = cross(pos, vel);
+  const h2 = dot(c, c).toVar();
+  const b = float(0.0).sub(c.y);                   // photon value, constant along the ray
+  const color = vec3(0.0).toVar();
+  const alpha = float(0.0).toVar();
+  const done = float(0.0).toVar();
+
+  Loop(uSteps, () => {
+    const dt = clamp(length(pos).mul(0.08), 0.02, 1.5).toVar();   // toVar: freeze the value
+    vel.addAssign(accel(pos, h2).mul(dt.mul(0.5)));
+    const prev = pos.toVar();
+    pos.addAssign(vel.mul(dt));
+    vel.addAssign(accel(pos, h2).mul(dt.mul(0.5)));
+    If(prev.y.mul(pos.y).lessThan(0.0), () => {
+      const t = prev.y.div(prev.y.sub(pos.y)).toVar();
+      const hit = prev.add(pos.sub(prev).mul(t)).toVar();
+      const rh = length(hit).toVar();
+      If(rh.greaterThan(uDiskIn).and(rh.lessThan(uDiskOut)), () => {   // disk bounds are now sliders
+        const inv = float(1.0).sub(alpha).toVar();
+        color.addAssign(diskSample(hit, b, s, diskNoise(hit)).mul(inv));
+        alpha.addAssign(inv.mul(0.8));            // hitAlpha = 0.8, inherited from the baseline
+      });
+    });
+    const rn = length(pos).toVar();
+    If(rn.lessThan(1.0), () => { done.assign(1.0); Break(); });
+    If(rn.greaterThan(40.0).and(dot(pos, vel).greaterThan(0.0)), () => {
+      color.addAssign(stars(normalize(vel)).mul(float(1.0).sub(alpha)));
+      done.assign(1.0);
+      Break();
+    });
+  });
+  return vec4(color, 1.0);
+});
+
+// Camera, orbit controls
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 2, 15);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enablePan = false; controls.minDistance = 4; controls.maxDistance = 30;
+
+// Pipeline: trace into a render target, add bloom, tonemap on output
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+const pipeline = new THREE.RenderPipeline(renderer);
+const sceneTex = rtt(trace());
+const bloomPass = bloom(sceneTex, 0.6, 0.4, 0.8);   // (input, strength, radius, threshold)
+pipeline.outputNode = sceneTex.add(bloomPass);
+
+// GUI: presets, steps, bloom, render scale, disk physics, view
+const gui = new GUI();
+
+const quality = { scale: 1.0 };
+function applyScale() {
+  renderer.setPixelRatio(quality.scale);
+  renderer.setSize(innerWidth, innerHeight);
+}
+
+const ctrlSteps = gui.add(uSteps, 'value', 50, 400, 1).name('max steps');
+const ctrlBloom = gui.add(bloomPass.strength, 'value', 0, 2).name('bloom');
+const ctrlScale = gui.add(quality, 'scale', 0.25, 2.0, 0.05).name('render scale').onChange(applyScale);
+
+const PRESETS = {
+  'low    (0.5x, 100 steps)': { scale: 0.50, steps: 100 },
+  'medium (0.75x, 200 steps)': { scale: 0.75, steps: 200 },
+  'high   (1.0x, 300 steps)': { scale: 1.00, steps: 300 }
+};
+const presets = { name: 'medium (0.75x, 200 steps)' };
+gui.add(presets, 'name', Object.keys(PRESETS)).name('quality preset').onChange(name => {
+  const p = PRESETS[name];
+  quality.scale = p.scale;
+  uSteps.value = p.steps;
+  applyScale();
+  ctrlScale.updateDisplay();
+  ctrlSteps.updateDisplay();
+});
+
+const state = { shift: true };
+gui.add(state, 'shift').name('colour shift').onChange(v => { uShift.value = v ? 1.0 : 0.0; });
+gui.add(uExposure, 'value', 0.1, 10.0, 0.1).name('exposure');
+gui.add(uTPeak, 'value', 2000, 20000, 100).name('T peak');
+gui.add(uTurb, 'value', 0.0, 1.0, 0.01).name('turbulence');
+gui.add(uDiskIn, 'value', 1.5, 6.0, 0.1).name('disk inner r');
+gui.add(uDiskOut, 'value', 6.0, 25.0, 0.1).name('disk outer r');
+
+// FOV: the shader builds rays with uTanHalfFov, so both must move together
+const view = { fov: 60 };
+gui.add(view, 'fov', 20, 100, 1).name('field of view').onChange(v => {
+  uFov.value = v;
+  uTanHalfFov.value = Math.tan(THREE.MathUtils.degToRad(v) / 2);
+  camera.fov = v;
+  camera.updateProjectionMatrix();
+});
+
+// Camera presets: move the camera, then let OrbitControls pick up from there
+const VIEWS = {
+  'default':  { p: [0.0, 2.0, 15.0], fov: 60 },
+  'edge on':  { p: [0.0, 0.05, 15.0], fov: 60 },
+  'top down': { p: [0.0, 12.0, 0.001], fov: 60 },
+  'close in': { p: [0.0, 1.0, 4.2], fov: 60 }
+};
+const viewBtns = gui.addFolder('camera');
+for (const name of Object.keys(VIEWS)) {
+  viewBtns.add({ go: () => applyView(name) }, 'go').name(name);
+}
+function applyView(name) {
+  const v = VIEWS[name];
+  camera.position.set(v.p[0], v.p[1], v.p[2]);
+  controls.target.set(0, 0, 0);
+  controls.update();
+  camera.updateMatrixWorld();
+}
+
+// Save a PNG: render, then read the canvas back in the same task
+function saveImage() {
+  pipeline.render();
+  const url = renderer.domElement.toDataURL('image/png');
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'blackhole.png';
+  a.click();
+}
+viewBtns.add({ go: saveImage }, 'go').name('save PNG');
+
+// FPS counter and pause-when-hidden
+const fpsEl = document.getElementById('fps');
+let fpsFrames = 0;
+let fpsLast = performance.now();
+let paused = false;
+
+document.addEventListener('visibilitychange', () => {
+  paused = document.hidden;
+  if (!paused) {
+    fpsFrames = 0;                       // drop the frames lost while hidden
+    fpsLast = performance.now();
+  }
+});
+
+addEventListener('resize', () => {
+  renderer.setSize(innerWidth, innerHeight);
+  uAspect.value = innerWidth / innerHeight;
+});
+renderer.setAnimationLoop(() => {
+  if (paused) return;                    // no controls update, no render
+  controls.update();
+  camera.updateMatrixWorld();
+  uCamPos.value.copy(camera.position);
+  camera.matrixWorld.extractBasis(uRight.value, uUp.value, uFwd.value);
+  uFwd.value.negate();                 // a camera looks down its -Z axis
+  pipeline.render();
+
+  fpsFrames++;
+  const now = performance.now();
+  if (now - fpsLast >= 1000) {
+    fpsEl.textContent = Math.round(fpsFrames * 1000 / (now - fpsLast)) + ' fps';
+    fpsFrames = 0;
+    fpsLast = now;
+  }
+});
+</script>
+</body>
+</html>
+
+							<script>
+                            	
+							</script>
+                        </body>
+                        </html>
+                    
