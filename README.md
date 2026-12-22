@@ -24,7 +24,9 @@ A real-time relativistic black hole rendered entirely in a single HTML file. Eve
 
 ## Controls
 
-Drag to orbit, scroll to zoom. The lil-gui panel exposes:
+Drag to orbit, scroll to zoom. The lil-gui panel ( pictured right ) exposes:
+
+<img src="blackhole-closeup.png" alt="lil-gui control panel" width="220" align="right">
 
 | Control | What it does |
 |---|---|
@@ -40,6 +42,10 @@ Drag to orbit, scroll to zoom. The lil-gui panel exposes:
 | **field of view** | camera FOV; shader ray construction stays in sync automatically |
 | **camera presets** | default / edge-on / top-down / close-in viewpoints — edge-on best shows the Doppler asymmetry, top-down shows the spiral turbulence |
 | **save PNG** | grabs the current frame as `blackhole.png` (this is how the screenshots above were made) |
+
+<br clear="right">
+
+Example settings for a dramatic close-in shot: **render scale 1, max steps 300 (high preset), exposure 3.2, T peak 5600 K, turbulence 0.21, disk inner r 3 / outer r 11.7, field of view 100** — the wide FOV plus high exposure makes the disk fill the frame and blow out to white-hot near the photon ring.
 
 ## Requirements
 
@@ -63,6 +69,7 @@ Single file, zero build step, zero dependencies to install:
 ├── index.html            # redirect to Blackhole.html for GitHub Pages
 ├── blackhole-view-1.png  # angled view, Doppler beaming visible
 ├── blackhole-view-2.png  # shallower view, lensed disk arc
+├── blackhole-closeup.png # control panel screenshot used in the Controls section
 └── README.md
 ```
 
